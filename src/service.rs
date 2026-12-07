@@ -1,0 +1,640 @@
+//! Kick service implementation for TypeType.
+
+use crate::api::{
+    ChannelV2, ChannelVideosEnvelope, ClipEnvelope, LivestreamsEnvelope, SearchResponse, VodPlaybackResponse,
+    WebLivestream, WebVideo, parse_timestamp,
+};
+use crate::links::{
+    HOST, KickTarget, WEB_API_HOST, channel_url, clip_url, live_url, parse_url, percent_encode, resolve_kind, vod_url,
+};
+use crate::protocol::{
+    BAD_INPUT, BLOCKED, Channel, NOT_FOUND, Report, SearchPage, Streams, UNAVAILABLE, Video, VideoItem,
+};
+
+const TRENDING_LIMIT: usize = 24;
+const SEARCH_VOD_CHANNELS: usize = 3;
+const BATCH_TIMEOUT_MS: u32 = 5_000;
+const PLAYBACK_REQUEST_BODY: &str =
+    r#"{"video_player":{"player":{}},"video_session":{},"user_session":{"non_personalised_ads":true}}"#;
+
+pub trait Http {
+    fn get(&self, url: &str) -> Result<String, Report>;
+    fn post_json(&self, url: &str, body: &str) -> Result<String, Report>;
+    fn get_all(&self, urls: &[String], timeout_ms: u32) -> Vec<Result<String, Report>>;
+}
+
+pub struct Service<H> {
+    pub http: H,
+}
+
+impl<H: Http> Service<H> {
+    pub fn resolve(&self, url: &str) -> &'static str {
+        resolve_kind(url)
+    }
+
+    pub fn trending(&self, page: &str) -> Result<SearchPage, Report> {
+        let mut url =
+            format!("https://{WEB_API_HOST}/api/v1/livestreams?limit={TRENDING_LIMIT}&sort=viewer_count_desc");
+        let cursor = page.trim();
+        if !cursor.is_empty() {
+            url.push_str("&after=");
+            url.push_str(&percent_encode(cursor));
+        }
+
+        let body = self.http.get(&url)?;
+        let env: LivestreamsEnvelope = decode(&url, &body)?;
+        let items = env
+            .data
+            .livestreams
+            .into_iter()
+            .filter(|s| !s.channel.slug.is_empty())
+            .map(map_web_livestream)
+            .collect();
+        let next_page = env.data.pagination.and_then(|p| p.next_cursor).unwrap_or_default();
+        Ok(SearchPage { items, next_page })
+    }
+
+    pub fn search(&self, query: &str, page: &str) -> Result<SearchPage, Report> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(Report::new(BAD_INPUT, "empty query"));
+        }
+        if !page.is_empty() {
+            return Ok(SearchPage::default());
+        }
+
+        let url = format!("https://{HOST}/api/search?searched_word={}", percent_encode(query));
+        let body = self.http.get(&url)?;
+        let res: SearchResponse = decode(&url, &body)?;
+
+        let mut items = Vec::new();
+        let mut vod_channel_ids = Vec::new();
+
+        for ch in &res.channels {
+            if ch.slug.is_empty() {
+                continue;
+            }
+            if ch.is_live {
+                let username = ch
+                    .user
+                    .as_ref()
+                    .map(|u| u.username.as_str())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(&ch.slug);
+                let avatar = ch.user.as_ref().and_then(|u| u.profile_pic.clone()).unwrap_or_default();
+                items.push(VideoItem {
+                    url: live_url(&ch.slug),
+                    title: format!("{username} (Live)"),
+                    thumbnail_url: format!(
+                        "https://{WEB_API_HOST}/api/v1/channels/{}/thumbnail.jpeg?height=720",
+                        ch.id
+                    ),
+                    uploader_name: username.to_string(),
+                    uploader_url: channel_url(&ch.slug),
+                    uploader_avatar_url: avatar,
+                    is_live: true,
+                    ..Default::default()
+                });
+            }
+            if ch.id > 0 && vod_channel_ids.len() < SEARCH_VOD_CHANNELS {
+                vod_channel_ids.push(ch.id);
+            }
+        }
+
+        // Include recent public VODs from top matching channels so offline channels remain searchable.
+        if !vod_channel_ids.is_empty() {
+            let urls: Vec<String> = vod_channel_ids
+                .iter()
+                .map(|id| format!("https://{WEB_API_HOST}/api/v1/channels/{id}/videos"))
+                .collect();
+            for (req_url, resp) in urls.iter().zip(self.http.get_all(&urls, BATCH_TIMEOUT_MS)) {
+                if let Ok(text) = resp
+                    && let Ok(env) = decode::<ChannelVideosEnvelope>(req_url, &text)
+                {
+                    for v in env.data.into_iter().filter(is_public_vod).take(6) {
+                        items.push(map_web_video(v, None));
+                    }
+                }
+            }
+        }
+
+        Ok(SearchPage {
+            items,
+            next_page: String::new(),
+        })
+    }
+
+    pub fn channel(&self, url: &str, page: &str) -> Result<Channel, Report> {
+        let slug = match parse_url(url) {
+            Some(
+                KickTarget::Channel { slug }
+                | KickTarget::Live { slug }
+                | KickTarget::Vod { slug, .. }
+                | KickTarget::Clip { slug, .. },
+            ) => slug,
+            None => return Err(Report::new(BAD_INPUT, format!("not a kick URL: {url}"))),
+        };
+
+        let ch_url = format!("https://{HOST}/api/v2/channels/{}", percent_encode(&slug));
+        let body = self.http.get(&ch_url)?;
+        let ch: ChannelV2 = decode(&ch_url, &body)?;
+        if ch.slug.is_empty() {
+            return Err(Report::new(NOT_FOUND, format!("channel not found: {slug}")));
+        }
+
+        let name = ch
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ch.slug.clone());
+        let avatar_url = ch.user.as_ref().and_then(|u| u.profile_pic.clone()).unwrap_or_default();
+        let description = ch.user.as_ref().and_then(|u| u.bio.clone()).unwrap_or_default();
+        let banner_url = ch.banner_image.map(|b| b.url).unwrap_or_default();
+
+        let mut videos = Vec::new();
+        if page.is_empty() {
+            if let Some(ls) = &ch.livestream
+                && ls.is_live
+            {
+                let thumb = ls
+                    .thumbnail
+                    .as_ref()
+                    .and_then(|t| t.src.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "https://{WEB_API_HOST}/api/v1/channels/{}/thumbnail.jpeg?height=720",
+                            ch.id
+                        )
+                    });
+                videos.push(VideoItem {
+                    url: live_url(&ch.slug),
+                    title: if ls.session_title.is_empty() {
+                        format!("{name} (Live)")
+                    } else {
+                        ls.session_title.clone()
+                    },
+                    thumbnail_url: thumb,
+                    uploader_name: name.clone(),
+                    uploader_url: channel_url(&ch.slug),
+                    uploader_avatar_url: avatar_url.clone(),
+                    view_count: ls.viewer_count,
+                    published_at: ls
+                        .start_time
+                        .as_deref()
+                        .or(ls.created_at.as_deref())
+                        .map(parse_timestamp)
+                        .unwrap_or(0),
+                    is_live: true,
+                    short_description: ls.categories.first().map(|c| c.name.clone()).unwrap_or_default(),
+                    ..Default::default()
+                });
+            }
+
+            if ch.id > 0 {
+                let vids_url = format!("https://{WEB_API_HOST}/api/v1/channels/{}/videos", ch.id);
+                if let Ok(vids_body) = self.http.get(&vids_url)
+                    && let Ok(env) = decode::<ChannelVideosEnvelope>(&vids_url, &vids_body)
+                {
+                    for v in env.data.into_iter().filter(is_public_vod) {
+                        videos.push(map_web_video(v, Some(&avatar_url)));
+                    }
+                }
+            }
+            videos.sort_by(|a, b| {
+                b.is_live
+                    .cmp(&a.is_live)
+                    .then_with(|| b.published_at.cmp(&a.published_at))
+            });
+        }
+
+        Ok(Channel {
+            url: channel_url(&ch.slug),
+            name,
+            avatar_url,
+            description,
+            subscriber_count: ch.followers_count,
+            banner_url,
+            videos,
+            next_page: String::new(),
+        })
+    }
+
+    pub fn video(&self, url: &str) -> Result<Video, Report> {
+        match parse_url(url) {
+            Some(KickTarget::Vod { slug, id }) => self.vod(&slug, &id),
+            Some(KickTarget::Clip { slug, id }) => self.clip(&slug, &id),
+            Some(KickTarget::Live { slug } | KickTarget::Channel { slug }) => self.live(&slug),
+            None => Err(Report::new(BAD_INPUT, format!("not a kick URL: {url}"))),
+        }
+    }
+
+    fn live(&self, slug: &str) -> Result<Video, Report> {
+        let ch_url = format!("https://{HOST}/api/v2/channels/{}", percent_encode(slug));
+        let body = self.http.get(&ch_url)?;
+        let ch: ChannelV2 = decode(&ch_url, &body)?;
+        if ch.slug.is_empty() {
+            return Err(Report::new(NOT_FOUND, format!("channel not found: {slug}")));
+        }
+
+        let ls = ch
+            .livestream
+            .filter(|l| l.is_live)
+            .ok_or_else(|| Report::new(NOT_FOUND, format!("channel {slug} is offline")))?;
+
+        let hls = ch
+            .playback_url
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Report::new(NOT_FOUND, format!("no playback URL for {slug}")))?;
+
+        let name = ch
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ch.slug.clone());
+        let avatar_url = ch.user.as_ref().and_then(|u| u.profile_pic.clone()).unwrap_or_default();
+        let thumbnail_url = ls
+            .thumbnail
+            .and_then(|t| t.src)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "https://{WEB_API_HOST}/api/v1/channels/{}/thumbnail.jpeg?height=720",
+                    ch.id
+                )
+            });
+        let category = ls.categories.first().map(|c| c.name.clone()).unwrap_or_default();
+
+        Ok(Video {
+            item: VideoItem {
+                url: live_url(&ch.slug),
+                title: if ls.session_title.is_empty() {
+                    format!("{name} (Live)")
+                } else {
+                    ls.session_title
+                },
+                thumbnail_url,
+                uploader_name: name,
+                uploader_url: channel_url(&ch.slug),
+                uploader_avatar_url: avatar_url,
+                duration_seconds: 0,
+                view_count: ls.viewer_count,
+                published_at: ls
+                    .start_time
+                    .as_deref()
+                    .or(ls.created_at.as_deref())
+                    .map(parse_timestamp)
+                    .unwrap_or(0),
+                is_live: true,
+                short_description: category.clone(),
+            },
+            tags: ls.tags,
+            category,
+            streams: Streams {
+                hls,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    fn vod(&self, slug: &str, id: &str) -> Result<Video, Report> {
+        let pb_url = format!("https://{WEB_API_HOST}/api/v1/stream/{}/playback", percent_encode(id));
+        let body = self.http.post_json(&pb_url, PLAYBACK_REQUEST_BODY)?;
+        let pb: VodPlaybackResponse = decode(&pb_url, &body)?;
+
+        let hls = pb
+            .playback_url
+            .and_then(|p| p.vod.filter(|s| !s.is_empty()).or(p.live))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Report::new(BLOCKED, format!("no playable VOD stream for {id}")))?;
+
+        let session = pb.video_session.unwrap_or_default();
+        let creator_id = session.creator_id.as_deref().unwrap_or_default();
+
+        let meta = if !creator_id.is_empty() {
+            let vids_url = format!(
+                "https://{WEB_API_HOST}/api/v1/channels/{}/videos",
+                percent_encode(creator_id)
+            );
+            self.http
+                .get(&vids_url)
+                .ok()
+                .and_then(|text| decode::<ChannelVideosEnvelope>(&vids_url, &text).ok())
+                .and_then(|env| env.data.into_iter().find(|v| v.id == id))
+        } else {
+            None
+        };
+
+        let (item, category) = match meta {
+            Some(v) => {
+                let cat = v.category.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+                (map_web_video(v, None), cat)
+            }
+            None => {
+                let uploader = session
+                    .video_series
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slug.to_string());
+                let cat = session.video_content_type.unwrap_or_default();
+                (
+                    VideoItem {
+                        url: vod_url(slug, id),
+                        title: session
+                            .video_title
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("{uploader} VOD")),
+                        uploader_name: uploader,
+                        uploader_url: channel_url(slug),
+                        duration_seconds: session.video_duration,
+                        short_description: cat.clone(),
+                        ..Default::default()
+                    },
+                    cat,
+                )
+            }
+        };
+
+        Ok(Video {
+            item,
+            category,
+            streams: Streams {
+                hls,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    fn clip(&self, slug: &str, id: &str) -> Result<Video, Report> {
+        let api_url = format!("https://{HOST}/api/v2/clips/{}", percent_encode(id));
+        let body = self.http.get(&api_url)?;
+        let env: ClipEnvelope = decode(&api_url, &body)?;
+        let clip = env
+            .clip
+            .ok_or_else(|| Report::new(NOT_FOUND, format!("clip not found: {id}")))?;
+
+        let hls = clip
+            .video_url
+            .filter(|s| !s.is_empty())
+            .or(clip.clip_url.filter(|s| !s.is_empty()))
+            .or(clip.playback_url.filter(|s| !s.is_empty()))
+            .ok_or_else(|| Report::new(NOT_FOUND, format!("no stream URL for clip {id}")))?;
+
+        let ch_slug = clip
+            .channel
+            .as_ref()
+            .map(|c| c.slug.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug);
+        let uploader_name = clip
+            .channel
+            .as_ref()
+            .map(|c| c.username.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ch_slug.to_string());
+        let uploader_avatar_url = clip
+            .channel
+            .as_ref()
+            .and_then(|c| c.profile_picture.clone())
+            .unwrap_or_default();
+        let category = clip.category.map(|c| c.name).unwrap_or_default();
+        let views = clip.views.max(clip.view_count);
+        let likes = clip.likes.max(clip.likes_count);
+
+        Ok(Video {
+            item: VideoItem {
+                url: clip_url(ch_slug, &clip.id),
+                title: clip.title,
+                thumbnail_url: clip.thumbnail_url.unwrap_or_default(),
+                uploader_name,
+                uploader_url: channel_url(ch_slug),
+                uploader_avatar_url,
+                duration_seconds: clip.duration,
+                view_count: views,
+                published_at: clip.created_at.as_deref().map(parse_timestamp).unwrap_or(0),
+                is_live: false,
+                short_description: category.clone(),
+            },
+            like_count: likes,
+            category,
+            streams: Streams {
+                hls,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+fn is_public_vod(v: &WebVideo) -> bool {
+    !v.id.is_empty() && !v.channel.slug.is_empty() && (v.status.is_empty() || v.status == "public")
+}
+
+fn map_web_livestream(ls: WebLivestream) -> VideoItem {
+    let name = if ls.channel.username.is_empty() {
+        ls.channel.slug.clone()
+    } else {
+        ls.channel.username
+    };
+    VideoItem {
+        url: live_url(&ls.channel.slug),
+        title: if ls.title.is_empty() {
+            format!("{name} (Live)")
+        } else {
+            ls.title
+        },
+        thumbnail_url: ls.thumbnail.and_then(|t| t.src).unwrap_or_default(),
+        uploader_name: name,
+        uploader_url: channel_url(&ls.channel.slug),
+        uploader_avatar_url: ls.channel.profile_pic.unwrap_or_default(),
+        duration_seconds: 0,
+        view_count: ls.viewer_count,
+        published_at: ls.start_time.as_deref().map(parse_timestamp).unwrap_or(0),
+        is_live: true,
+        short_description: ls.category.map(|c| c.name).unwrap_or_default(),
+    }
+}
+
+fn map_web_video(v: WebVideo, fallback_avatar: Option<&str>) -> VideoItem {
+    let name = if v.channel.username.is_empty() {
+        v.channel.slug.clone()
+    } else {
+        v.channel.username
+    };
+    let avatar = v
+        .channel
+        .profile_pic
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_avatar.map(str::to_string))
+        .unwrap_or_default();
+    VideoItem {
+        url: vod_url(&v.channel.slug, &v.id),
+        title: v.title,
+        thumbnail_url: v.thumbnail.and_then(|t| t.src).unwrap_or_default(),
+        uploader_name: name,
+        uploader_url: channel_url(&v.channel.slug),
+        uploader_avatar_url: avatar,
+        duration_seconds: v.duration,
+        view_count: v.viewer_count,
+        published_at: v.start_time.as_deref().map(parse_timestamp).unwrap_or(0),
+        is_live: v.is_live,
+        short_description: v.category.map(|c| c.name).unwrap_or_default(),
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(url: &str, body: &str) -> Result<T, Report> {
+    serde_json::from_str(body).map_err(|e| Report::new(UNAVAILABLE, format!("{url}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct FakeHttp {
+        gets: HashMap<String, String>,
+        posts: HashMap<String, String>,
+    }
+
+    impl FakeHttp {
+        fn new() -> Self {
+            Self {
+                gets: HashMap::new(),
+                posts: HashMap::new(),
+            }
+        }
+        fn on_get(mut self, url: &str, body: &str) -> Self {
+            self.gets.insert(url.to_string(), body.to_string());
+            self
+        }
+        fn on_post(mut self, url: &str, body: &str) -> Self {
+            self.posts.insert(url.to_string(), body.to_string());
+            self
+        }
+    }
+
+    impl Http for FakeHttp {
+        fn get(&self, url: &str) -> Result<String, Report> {
+            self.gets
+                .get(url)
+                .cloned()
+                .ok_or_else(|| Report::new(NOT_FOUND, url.to_string()))
+        }
+        fn post_json(&self, url: &str, _body: &str) -> Result<String, Report> {
+            self.posts
+                .get(url)
+                .cloned()
+                .ok_or_else(|| Report::new(NOT_FOUND, url.to_string()))
+        }
+        fn get_all(&self, urls: &[String], _timeout_ms: u32) -> Vec<Result<String, Report>> {
+            urls.iter().map(|u| self.get(u)).collect()
+        }
+    }
+
+    #[test]
+    fn trending_maps_livestreams_and_cursor() {
+        let http = FakeHttp::new().on_get(
+            "https://web.kick.com/api/v1/livestreams?limit=24&sort=viewer_count_desc",
+            r#"{
+                "data": {
+                    "livestreams": [{
+                        "title": "Big Stream",
+                        "viewer_count": 1234,
+                        "start_time": "2026-12-06T23:39:24Z",
+                        "thumbnail": {"src": "https://web.kick.com/thumb.jpeg"},
+                        "channel": {"id": 10, "slug": "demo", "username": "Demo", "profile_pic": "https://files.kick.com/av.webp"},
+                        "category": {"name": "Just Chatting"}
+                    }],
+                    "pagination": {"next_cursor": "abc123"}
+                }
+            }"#,
+        );
+        let page = Service { http }.trending("").unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].url, "https://kick.com/demo/live");
+        assert_eq!(page.items[0].uploader_url, "https://kick.com/demo");
+        assert!(page.items[0].is_live);
+        assert_eq!(page.next_page, "abc123");
+    }
+
+    #[test]
+    fn vod_fetches_playback_and_metadata() {
+        let http = FakeHttp::new()
+            .on_post(
+                "https://web.kick.com/api/v1/stream/vod-1/playback",
+                r#"{
+                    "playback_url": {"vod": "https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok"},
+                    "video_session": {"creator_id": "668", "video_title": "Fallback", "video_duration": 100}
+                }"#,
+            )
+            .on_get(
+                "https://web.kick.com/api/v1/channels/668/videos",
+                r#"{
+                    "data": [{
+                        "id": "vod-1",
+                        "title": "Real VOD Title",
+                        "duration": 3600,
+                        "viewer_count": 500,
+                        "start_time": "2026-12-06T23:39:24Z",
+                        "status": "public",
+                        "thumbnail": {"src": "https://web.kick.com/t.jpeg"},
+                        "channel": {"id": 668, "slug": "xqc", "username": "xQc"},
+                        "category": {"name": "Gaming"}
+                    }]
+                }"#,
+            );
+
+        let v = Service { http }.video("https://kick.com/xqc/videos/vod-1").unwrap();
+        assert_eq!(v.item.title, "Real VOD Title");
+        assert_eq!(v.item.duration_seconds, 3600);
+        assert_eq!(v.category, "Gaming");
+        assert_eq!(
+            v.streams.hls,
+            "https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok"
+        );
+    }
+
+    #[test]
+    fn clip_returns_hls_stream() {
+        let http = FakeHttp::new().on_get(
+            "https://kick.com/api/v2/clips/clip_1",
+            r#"{
+                "clip": {
+                    "id": "clip_1",
+                    "title": "Funny clip",
+                    "video_url": "https://clips.kick.com/clips/d5/clip_1/master.m3u8",
+                    "thumbnail_url": "https://clips.kick.com/clips/d5/clip_1/thumbnail.webp",
+                    "duration": 42,
+                    "views": 99,
+                    "likes": 5,
+                    "created_at": "2026-12-07T09:26:33Z",
+                    "channel": {"slug": "xqc", "username": "xQc"}
+                }
+            }"#,
+        );
+        let v = Service { http }.video("https://kick.com/xqc/clips/clip_1").unwrap();
+        assert_eq!(v.item.title, "Funny clip");
+        assert_eq!(v.item.duration_seconds, 42);
+        assert_eq!(v.like_count, 5);
+        assert_eq!(v.streams.hls, "https://clips.kick.com/clips/d5/clip_1/master.m3u8");
+    }
+
+    #[test]
+    fn offline_live_channel_reports_not_found() {
+        let http = FakeHttp::new().on_get(
+            "https://kick.com/api/v2/channels/xqc",
+            r#"{"id": 668, "slug": "xqc", "playback_url": "https://x.live-video.net/a.m3u8", "livestream": null}"#,
+        );
+        let err = Service { http }.video("https://kick.com/xqc/live").unwrap_err();
+        assert_eq!(err.code, NOT_FOUND);
+    }
+
+    #[test]
+    fn search_rejects_empty_query() {
+        let err = Service { http: FakeHttp::new() }.search("   ", "").unwrap_err();
+        assert_eq!(err.code, BAD_INPUT);
+    }
+}
