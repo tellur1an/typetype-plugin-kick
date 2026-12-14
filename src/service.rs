@@ -8,7 +8,7 @@ use crate::links::{
     HOST, KickTarget, WEB_API_HOST, channel_url, clip_url, live_url, parse_url, percent_encode, resolve_kind, vod_url,
 };
 use crate::protocol::{
-    BAD_INPUT, BLOCKED, Channel, NOT_FOUND, Report, SearchPage, Streams, UNAVAILABLE, Video, VideoItem,
+    BAD_INPUT, BLOCKED, Channel, ChannelItem, NOT_FOUND, Report, SearchPage, Streams, UNAVAILABLE, Video, VideoItem,
 };
 
 const TRENDING_LIMIT: usize = 24;
@@ -51,7 +51,11 @@ impl<H: Http> Service<H> {
             .map(map_web_livestream)
             .collect();
         let next_page = env.data.pagination.and_then(|p| p.next_cursor).unwrap_or_default();
-        Ok(SearchPage { items, next_page })
+        Ok(SearchPage {
+            items,
+            next_page,
+            ..Default::default()
+        })
     }
 
     pub fn search(&self, query: &str, page: &str) -> Result<SearchPage, Report> {
@@ -68,20 +72,30 @@ impl<H: Http> Service<H> {
         let res: SearchResponse = decode(&url, &body)?;
 
         let mut items = Vec::new();
-        let mut vod_channel_ids = Vec::new();
+        let mut channels = Vec::new();
+        let mut vod_channels = Vec::new();
 
         for ch in &res.channels {
-            if ch.slug.is_empty() {
+            if ch.slug.is_empty() || channels.iter().any(|c: &ChannelItem| c.url == channel_url(&ch.slug)) {
                 continue;
             }
+
+            let username = ch
+                .user
+                .as_ref()
+                .map(|u| u.username.as_str())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(&ch.slug);
+            let avatar = ch.user.as_ref().and_then(|u| u.profile_pic.clone()).unwrap_or_default();
+            channels.push(ChannelItem {
+                url: channel_url(&ch.slug),
+                name: username.to_owned(),
+                avatar_url: avatar.clone(),
+                subscriber_count: ch.followers_count,
+                description: ch.user.as_ref().and_then(|u| u.bio.clone()).unwrap_or_default(),
+                verified: is_verified(ch.verified.as_ref()),
+            });
             if ch.is_live {
-                let username = ch
-                    .user
-                    .as_ref()
-                    .map(|u| u.username.as_str())
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or(&ch.slug);
-                let avatar = ch.user.as_ref().and_then(|u| u.profile_pic.clone()).unwrap_or_default();
                 items.push(VideoItem {
                     url: live_url(&ch.slug),
                     title: format!("{username} (Live)"),
@@ -96,29 +110,43 @@ impl<H: Http> Service<H> {
                     ..Default::default()
                 });
             }
-            if ch.id > 0 && vod_channel_ids.len() < SEARCH_VOD_CHANNELS {
-                vod_channel_ids.push(ch.id);
+            if ch.id > 0 && vod_channels.len() < SEARCH_VOD_CHANNELS {
+                vod_channels.push(ch);
             }
         }
 
         // Include recent public VODs from top matching channels so offline channels remain searchable.
-        if !vod_channel_ids.is_empty() {
-            let urls: Vec<String> = vod_channel_ids
+        if !vod_channels.is_empty() {
+            let urls: Vec<String> = vod_channels
                 .iter()
-                .map(|id| format!("https://{WEB_API_HOST}/api/v1/channels/{id}/videos"))
+                .map(|ch| format!("https://{WEB_API_HOST}/api/v1/channels/{}/videos", ch.id))
                 .collect();
-            for (req_url, resp) in urls.iter().zip(self.http.get_all(&urls, BATCH_TIMEOUT_MS)) {
+            for ((req_url, resp), ch) in urls
+                .iter()
+                .zip(self.http.get_all(&urls, BATCH_TIMEOUT_MS))
+                .zip(vod_channels)
+            {
                 if let Ok(text) = resp
                     && let Ok(env) = decode::<ChannelVideosEnvelope>(req_url, &text)
                 {
-                    for v in env.data.into_iter().filter(is_public_vod).take(6) {
-                        items.push(map_web_video(v, None));
+                    for v in env
+                        .data
+                        .into_iter()
+                        .filter(is_public_vod)
+                        .filter(|v| v.channel.slug.eq_ignore_ascii_case(&ch.slug))
+                        .take(6)
+                    {
+                        items.push(map_web_video(
+                            v,
+                            ch.user.as_ref().and_then(|u| u.profile_pic.as_deref()),
+                        ));
                     }
                 }
             }
         }
 
         Ok(SearchPage {
+            channels,
             items,
             next_page: String::new(),
         })
@@ -210,6 +238,7 @@ impl<H: Http> Service<H> {
         }
 
         Ok(Channel {
+            verified: is_verified(ch.verified.as_ref()),
             url: channel_url(&ch.slug),
             name,
             avatar_url,
@@ -314,24 +343,43 @@ impl<H: Http> Service<H> {
         let session = pb.video_session.unwrap_or_default();
         let creator_id = session.creator_id.as_deref().unwrap_or_default();
 
-        let meta = if !creator_id.is_empty() {
-            let vids_url = format!(
+        // The VOD list omits profile pictures. Fetch the profile alongside it
+        // and only attach metadata from the channel that owns this recording.
+        let mut urls = vec![format!("https://{HOST}/api/v2/channels/{}", percent_encode(slug))];
+        if !creator_id.is_empty() {
+            urls.push(format!(
                 "https://{WEB_API_HOST}/api/v1/channels/{}/videos",
                 percent_encode(creator_id)
-            );
-            self.http
-                .get(&vids_url)
-                .ok()
-                .and_then(|text| decode::<ChannelVideosEnvelope>(&vids_url, &text).ok())
-                .and_then(|env| env.data.into_iter().find(|v| v.id == id))
-        } else {
-            None
-        };
+            ));
+        }
+        let mut responses = self.http.get_all(&urls, 2500).into_iter();
+        let profile = responses
+            .next()
+            .and_then(Result::ok)
+            .and_then(|body| serde_json::from_str::<ChannelV2>(&body).ok())
+            .filter(|c| c.slug.eq_ignore_ascii_case(slug) && (creator_id.is_empty() || c.id.to_string() == creator_id));
+        let avatar = profile.and_then(|c| c.user).and_then(|u| u.profile_pic);
+        let mut meta = None;
+        let mut related = Vec::new();
+        if let Some(Ok(body)) = responses.next()
+            && let Ok(env) = serde_json::from_str::<ChannelVideosEnvelope>(&body)
+        {
+            for v in env.data.into_iter().filter(is_public_vod) {
+                if !v.channel.slug.eq_ignore_ascii_case(slug) {
+                    continue;
+                }
+                if v.id == id {
+                    meta = Some(v);
+                } else if related.len() < 12 {
+                    related.push(map_web_video(v, avatar.as_deref()));
+                }
+            }
+        }
 
         let (item, category) = match meta {
             Some(v) => {
                 let cat = v.category.as_ref().map(|c| c.name.clone()).unwrap_or_default();
-                (map_web_video(v, None), cat)
+                (map_web_video(v, avatar.as_deref()), cat)
             }
             None => {
                 let uploader = session
@@ -347,6 +395,7 @@ impl<H: Http> Service<H> {
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| format!("{uploader} VOD")),
                         uploader_name: uploader,
+                        uploader_avatar_url: avatar.unwrap_or_default(),
                         uploader_url: channel_url(slug),
                         duration_seconds: session.video_duration,
                         short_description: cat.clone(),
@@ -359,6 +408,7 @@ impl<H: Http> Service<H> {
 
         Ok(Video {
             item,
+            related,
             category,
             streams: Streams {
                 hls,
@@ -429,8 +479,12 @@ impl<H: Http> Service<H> {
     }
 }
 
+fn is_verified(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
+}
+
 fn is_public_vod(v: &WebVideo) -> bool {
-    !v.id.is_empty() && !v.channel.slug.is_empty() && (v.status.is_empty() || v.status == "public")
+    !v.is_live && !v.id.is_empty() && !v.channel.slug.is_empty() && (v.status.is_empty() || v.status == "public")
 }
 
 fn map_web_livestream(ls: WebLivestream) -> VideoItem {
@@ -561,8 +615,29 @@ mod tests {
     }
 
     #[test]
+    fn offline_search_keeps_channel_identity_and_only_its_public_recordings() {
+        let http = FakeHttp::new()
+            .on_get("https://kick.com/api/search?searched_word=demo",
+                r#"{"channels":[{"id":7,"slug":"demo","verified":{"id":1},"followers_count":55,"user":{"username":"Demo","profilePic":"https://files.kick.com/icon.webp"}}]}"#)
+            .on_get("https://web.kick.com/api/v1/channels/7/videos",
+                r#"{"data":[{"id":"one","title":"Recording","channel":{"slug":"demo"}},
+                {"id":"two","status":"private","channel":{"slug":"demo"}},
+                {"id":"three","channel":{"slug":"other"}}]}"#);
+        let page = Service { http }.search("demo", "").unwrap();
+        assert_eq!(page.channels.len(), 1);
+        assert!(page.channels[0].verified);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].uploader_avatar_url, "https://files.kick.com/icon.webp");
+        assert_eq!(page.channels[0].url, page.items[0].uploader_url);
+    }
+
+    #[test]
     fn vod_fetches_playback_and_metadata() {
         let http = FakeHttp::new()
+            .on_get(
+                "https://kick.com/api/v2/channels/xqc",
+                r#"{"id":668,"slug":"xqc","user":{"profile_pic":"https://files.kick.com/av.webp"}}"#,
+            )
             .on_post(
                 "https://web.kick.com/api/v1/stream/vod-1/playback",
                 r#"{
@@ -583,12 +658,15 @@ mod tests {
                         "thumbnail": {"src": "https://web.kick.com/t.jpeg"},
                         "channel": {"id": 668, "slug": "xqc", "username": "xQc"},
                         "category": {"name": "Gaming"}
-                    }]
+                    },{"id":"vod-2","title":"Another","channel":{"slug":"xqc"}}]
                 }"#,
             );
 
         let v = Service { http }.video("https://kick.com/xqc/videos/vod-1").unwrap();
         assert_eq!(v.item.title, "Real VOD Title");
+        assert_eq!(v.item.uploader_avatar_url, "https://files.kick.com/av.webp");
+        assert_eq!(v.related.len(), 1);
+        assert_eq!(v.related[0].url, "https://kick.com/xqc/videos/vod-2");
         assert_eq!(v.item.duration_seconds, 3600);
         assert_eq!(v.category, "Gaming");
         assert_eq!(

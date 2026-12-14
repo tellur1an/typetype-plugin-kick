@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer};
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct ChannelV2 {
+    pub verified: Option<serde_json::Value>,
     #[serde(deserialize_with = "de_u64")]
     pub id: u64,
     pub slug: String,
@@ -186,6 +187,7 @@ pub struct SearchResponse {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct SearchChannel {
+    pub verified: Option<serde_json::Value>,
     #[serde(deserialize_with = "de_u64")]
     pub id: u64,
     pub slug: String,
@@ -233,7 +235,7 @@ fn de_u64<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 /// Parses UTC ISO-8601 (`2026-12-06T23:39:24Z`) or SQL (`2026-12-06 23:39:24`) timestamps to Unix milliseconds.
 pub fn parse_timestamp(s: &str) -> i64 {
     let b = s.as_bytes();
-    if b.len() < 19 {
+    if b.len() < 19 || !b.is_ascii() {
         return 0;
     }
     let Some(year) = parse_i64(&s[0..4]) else {
