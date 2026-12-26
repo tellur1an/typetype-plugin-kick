@@ -153,7 +153,16 @@ pub struct ClipEnvelope {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+pub struct ClipPage {
+    pub clips: Vec<ClipV2>,
+    #[serde(rename = "nextCursor")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct ClipV2 {
+    pub privacy: String,
     pub id: String,
     pub title: String,
     pub clip_url: Option<String>,

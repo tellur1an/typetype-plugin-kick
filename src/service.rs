@@ -1,8 +1,8 @@
 //! Kick service implementation for TypeType.
 
 use crate::api::{
-    ChannelV2, ChannelVideosEnvelope, ClipEnvelope, LivestreamsEnvelope, SearchResponse, VodPlaybackResponse,
-    WebLivestream, WebVideo, parse_timestamp,
+    ChannelV2, ChannelVideosEnvelope, ClipEnvelope, ClipPage, ClipV2, LivestreamsEnvelope, SearchResponse,
+    VodPlaybackResponse, WebLivestream, WebVideo, parse_timestamp,
 };
 use crate::links::{
     HOST, KickTarget, WEB_API_HOST, channel_url, clip_url, live_url, parse_url, percent_encode, resolve_kind, vod_url,
@@ -12,7 +12,7 @@ use crate::protocol::{
 };
 
 const TRENDING_LIMIT: usize = 24;
-const SEARCH_VOD_CHANNELS: usize = 3;
+const SEARCH_CHANNELS: usize = 4;
 const BATCH_TIMEOUT_MS: u32 = 5_000;
 const PLAYBACK_REQUEST_BODY: &str =
     r#"{"video_player":{"player":{}},"video_session":{},"user_session":{"non_personalised_ads":true}}"#;
@@ -63,9 +63,14 @@ impl<H: Http> Service<H> {
         if query.is_empty() {
             return Err(Report::new(BAD_INPUT, "empty query"));
         }
-        if !page.is_empty() {
-            return Ok(SearchPage::default());
-        }
+        let offset = if page.is_empty() {
+            0
+        } else {
+            page.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0 && n.is_multiple_of(SEARCH_CHANNELS))
+                .ok_or_else(|| Report::new(BAD_INPUT, "invalid search page"))?
+        };
 
         let url = format!("https://{HOST}/api/search?searched_word={}", percent_encode(query));
         let body = self.http.get(&url)?;
@@ -75,9 +80,17 @@ impl<H: Http> Service<H> {
         let mut channels = Vec::new();
         let mut vod_channels = Vec::new();
 
-        for ch in &res.channels {
-            if ch.slug.is_empty() || channels.iter().any(|c: &ChannelItem| c.url == channel_url(&ch.slug)) {
-                continue;
+        let mut seen = std::collections::HashSet::new();
+        let matches: Vec<_> = res
+            .channels
+            .iter()
+            .filter(|c| !c.slug.is_empty() && seen.insert(c.slug.to_ascii_lowercase()))
+            .collect();
+        let mut next_page = String::new();
+        for ch in matches.into_iter().skip(offset) {
+            if channels.len() == SEARCH_CHANNELS {
+                next_page = (offset + SEARCH_CHANNELS).to_string();
+                break;
             }
 
             let username = ch
@@ -110,22 +123,26 @@ impl<H: Http> Service<H> {
                     ..Default::default()
                 });
             }
-            if ch.id > 0 && vod_channels.len() < SEARCH_VOD_CHANNELS {
+            if ch.id > 0 {
                 vod_channels.push(ch);
             }
         }
 
         // Include recent public VODs from top matching channels so offline channels remain searchable.
         if !vod_channels.is_empty() {
-            let urls: Vec<String> = vod_channels
+            let mut urls: Vec<String> = vod_channels
                 .iter()
                 .map(|ch| format!("https://{WEB_API_HOST}/api/v1/channels/{}/videos", ch.id))
                 .collect();
-            for ((req_url, resp), ch) in urls
-                .iter()
-                .zip(self.http.get_all(&urls, BATCH_TIMEOUT_MS))
-                .zip(vod_channels)
-            {
+            // Four creators leave room for four concurrent live lookups in one host batch.
+            let live_channels: Vec<_> = vod_channels.iter().copied().filter(|ch| ch.is_live).collect();
+            urls.extend(
+                live_channels
+                    .iter()
+                    .map(|ch| format!("https://{HOST}/api/v2/channels/{}", percent_encode(&ch.slug))),
+            );
+            let mut responses = self.http.get_all(&urls, BATCH_TIMEOUT_MS).into_iter();
+            for ((req_url, ch), resp) in urls.iter().zip(vod_channels).zip(&mut responses) {
                 if let Ok(text) = resp
                     && let Ok(env) = decode::<ChannelVideosEnvelope>(req_url, &text)
                 {
@@ -143,12 +160,36 @@ impl<H: Http> Service<H> {
                     }
                 }
             }
+            for (ch, response) in live_channels.into_iter().zip(responses) {
+                if let Ok(body) = response
+                    && let Ok(profile) = serde_json::from_str::<ChannelV2>(&body)
+                    && profile.id == ch.id
+                    && profile.slug.eq_ignore_ascii_case(&ch.slug)
+                    && let Some(ls) = profile.livestream.filter(|l| l.is_live)
+                    && let Some(item) = items.iter_mut().find(|v| v.url == live_url(&ch.slug))
+                {
+                    if !ls.session_title.trim().is_empty() {
+                        item.title = ls.session_title;
+                    }
+                    item.view_count = ls.viewer_count;
+                    item.published_at = ls
+                        .start_time
+                        .or(ls.created_at)
+                        .as_deref()
+                        .map(parse_timestamp)
+                        .unwrap_or_default();
+                    item.short_description = ls.categories.first().map(|c| c.name.clone()).unwrap_or_default();
+                    if let Some(thumbnail) = ls.thumbnail.and_then(|t| t.src).filter(|s| !s.is_empty()) {
+                        item.thumbnail_url = thumbnail;
+                    }
+                }
+            }
         }
 
         Ok(SearchPage {
             channels,
             items,
-            next_page: String::new(),
+            next_page,
         })
     }
 
@@ -181,60 +222,79 @@ impl<H: Http> Service<H> {
         let banner_url = ch.banner_image.map(|b| b.url).unwrap_or_default();
 
         let mut videos = Vec::new();
-        if page.is_empty() {
-            if let Some(ls) = &ch.livestream
-                && ls.is_live
-            {
-                let thumb = ls
-                    .thumbnail
-                    .as_ref()
-                    .and_then(|t| t.src.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "https://{WEB_API_HOST}/api/v1/channels/{}/thumbnail.jpeg?height=720",
-                            ch.id
-                        )
-                    });
-                videos.push(VideoItem {
-                    url: live_url(&ch.slug),
-                    title: if ls.session_title.is_empty() {
-                        format!("{name} (Live)")
-                    } else {
-                        ls.session_title.clone()
-                    },
-                    thumbnail_url: thumb,
-                    uploader_name: name.clone(),
-                    uploader_url: channel_url(&ch.slug),
-                    uploader_avatar_url: avatar_url.clone(),
-                    view_count: ls.viewer_count,
-                    published_at: ls
-                        .start_time
-                        .as_deref()
-                        .or(ls.created_at.as_deref())
-                        .map(parse_timestamp)
-                        .unwrap_or(0),
-                    is_live: true,
-                    short_description: ls.categories.first().map(|c| c.name.clone()).unwrap_or_default(),
-                    ..Default::default()
+        if page.is_empty()
+            && let Some(ls) = &ch.livestream
+            && ls.is_live
+        {
+            let thumb = ls
+                .thumbnail
+                .as_ref()
+                .and_then(|t| t.src.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "https://{WEB_API_HOST}/api/v1/channels/{}/thumbnail.jpeg?height=720",
+                        ch.id
+                    )
                 });
-            }
+            videos.push(VideoItem {
+                url: live_url(&ch.slug),
+                title: if ls.session_title.is_empty() {
+                    format!("{name} (Live)")
+                } else {
+                    ls.session_title.clone()
+                },
+                thumbnail_url: thumb,
+                uploader_name: name.clone(),
+                uploader_url: channel_url(&ch.slug),
+                uploader_avatar_url: avatar_url.clone(),
+                view_count: ls.viewer_count,
+                published_at: ls
+                    .start_time
+                    .as_deref()
+                    .or(ls.created_at.as_deref())
+                    .map(parse_timestamp)
+                    .unwrap_or(0),
+                is_live: true,
+                short_description: ls.categories.first().map(|c| c.name.clone()).unwrap_or_default(),
+                ..Default::default()
+            });
+        }
 
-            if ch.id > 0 {
-                let vids_url = format!("https://{WEB_API_HOST}/api/v1/channels/{}/videos", ch.id);
-                if let Ok(vids_body) = self.http.get(&vids_url)
-                    && let Ok(env) = decode::<ChannelVideosEnvelope>(&vids_url, &vids_body)
-                {
-                    for v in env.data.into_iter().filter(is_public_vod) {
-                        videos.push(map_web_video(v, Some(&avatar_url)));
-                    }
+        let mut urls = vec![clips_url(&ch.slug, page)];
+        if page.is_empty() && ch.id > 0 {
+            urls.push(format!("https://{WEB_API_HOST}/api/v1/channels/{}/videos", ch.id));
+        }
+        let mut responses = self.http.get_all(&urls, BATCH_TIMEOUT_MS).into_iter();
+        let clips = responses
+            .next()
+            .ok_or_else(|| Report::new(UNAVAILABLE, "missing clip response"))?
+            .and_then(|body| clip_page(&body, &ch.slug, page));
+        if let Some(Ok(body)) = responses.next()
+            && let Ok(env) = serde_json::from_str::<ChannelVideosEnvelope>(&body)
+        {
+            videos.extend(
+                env.data
+                    .into_iter()
+                    .filter(is_public_vod)
+                    .filter(|v| v.channel.slug.eq_ignore_ascii_case(&ch.slug))
+                    .map(|v| map_web_video(v, Some(&avatar_url))),
+            );
+            videos.sort_by_key(|v| std::cmp::Reverse((v.is_live, v.published_at)));
+        }
+        let mut next_page = String::new();
+        match clips {
+            Ok(result) => {
+                if videos.len() + result.items.len() <= 100 {
+                    videos.extend(result.items);
+                    next_page = result.next_page;
+                } else if page.is_empty() {
+                    videos.truncate(100);
+                    next_page = "clips".to_string();
                 }
             }
-            videos.sort_by(|a, b| {
-                b.is_live
-                    .cmp(&a.is_live)
-                    .then_with(|| b.published_at.cmp(&a.published_at))
-            });
+            Err(e) if !page.is_empty() => return Err(e),
+            Err(_) => {}
         }
 
         Ok(Channel {
@@ -246,7 +306,7 @@ impl<H: Http> Service<H> {
             subscriber_count: ch.followers_count,
             banner_url,
             videos,
-            next_page: String::new(),
+            next_page,
         })
     }
 
@@ -296,7 +356,22 @@ impl<H: Http> Service<H> {
             });
         let category = ls.categories.first().map(|c| c.name.clone()).unwrap_or_default();
 
+        let mut related = Vec::new();
+        let url = format!("https://{WEB_API_HOST}/api/v1/channels/{}/videos", ch.id);
+        if let Some(Ok(body)) = self.http.get_all(&[url], 2000).pop()
+            && let Ok(env) = serde_json::from_str::<ChannelVideosEnvelope>(&body)
+        {
+            related = env
+                .data
+                .into_iter()
+                .filter(is_public_vod)
+                .filter(|v| v.channel.slug.eq_ignore_ascii_case(&ch.slug))
+                .take(12)
+                .map(|v| map_web_video(v, Some(&avatar_url)))
+                .collect();
+        }
         Ok(Video {
+            related,
             item: VideoItem {
                 url: live_url(&ch.slug),
                 title: if ls.session_title.is_empty() {
@@ -426,50 +501,45 @@ impl<H: Http> Service<H> {
             .clip
             .ok_or_else(|| Report::new(NOT_FOUND, format!("clip not found: {id}")))?;
 
+        if !clip.privacy.is_empty() && clip.privacy != "public" {
+            return Err(Report::new(BLOCKED, "clip is not public"));
+        }
+        let mut clip = clip;
         let hls = clip
             .video_url
+            .take()
             .filter(|s| !s.is_empty())
-            .or(clip.clip_url.filter(|s| !s.is_empty()))
-            .or(clip.playback_url.filter(|s| !s.is_empty()))
+            .or(clip.clip_url.take().filter(|s| !s.is_empty()))
+            .or(clip.playback_url.take().filter(|s| !s.is_empty()))
             .ok_or_else(|| Report::new(NOT_FOUND, format!("no stream URL for clip {id}")))?;
 
-        let ch_slug = clip
+        let likes = clip.likes.max(clip.likes_count);
+        let owner = clip
             .channel
             .as_ref()
             .map(|c| c.slug.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(slug);
-        let uploader_name = clip
-            .channel
-            .as_ref()
-            .map(|c| c.username.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ch_slug.to_string());
-        let uploader_avatar_url = clip
-            .channel
-            .as_ref()
-            .and_then(|c| c.profile_picture.clone())
+        let related = self
+            .http
+            .get_all(&[clips_url(owner, "")], 2000)
+            .pop()
+            .and_then(Result::ok)
+            .and_then(|body| clip_page(&body, owner, "").ok())
+            .map(|p| {
+                p.items
+                    .into_iter()
+                    .filter(|v| v.url != clip_url(owner, id))
+                    .take(12)
+                    .collect()
+            })
             .unwrap_or_default();
-        let category = clip.category.map(|c| c.name).unwrap_or_default();
-        let views = clip.views.max(clip.view_count);
-        let likes = clip.likes.max(clip.likes_count);
-
+        let item = map_clip(clip, slug);
         Ok(Video {
-            item: VideoItem {
-                url: clip_url(ch_slug, &clip.id),
-                title: clip.title,
-                thumbnail_url: clip.thumbnail_url.unwrap_or_default(),
-                uploader_name,
-                uploader_url: channel_url(ch_slug),
-                uploader_avatar_url,
-                duration_seconds: clip.duration,
-                view_count: views,
-                published_at: clip.created_at.as_deref().map(parse_timestamp).unwrap_or(0),
-                is_live: false,
-                short_description: category.clone(),
-            },
+            category: item.short_description.clone(),
+            item,
+            related,
             like_count: likes,
-            category,
             streams: Streams {
                 hls,
                 ..Default::default()
@@ -479,6 +549,78 @@ impl<H: Http> Service<H> {
     }
 }
 
+fn clips_url(slug: &str, page: &str) -> String {
+    let mut url = format!(
+        "https://{HOST}/api/v2/channels/{}/clips?sort=view&time=all",
+        percent_encode(slug)
+    );
+    if !page.is_empty() && page != "clips" {
+        url.push_str("&cursor=");
+        url.push_str(&percent_encode(page));
+    }
+    url
+}
+
+fn clip_page(body: &str, slug: &str, page: &str) -> Result<SearchPage, Report> {
+    let data: ClipPage = decode(&clips_url(slug, page), body)?;
+    let mut seen = std::collections::HashSet::new();
+    let items: Vec<_> = data
+        .clips
+        .into_iter()
+        .filter(|c| {
+            c.privacy == "public"
+                && !c.title.trim().is_empty()
+                && !c.id.is_empty()
+                && c.channel.as_ref().is_some_and(|ch| ch.slug.eq_ignore_ascii_case(slug))
+                && seen.insert(c.id.clone())
+        })
+        .map(|c| map_clip(c, slug))
+        .collect();
+    let next_page = data
+        .next_cursor
+        .filter(|s| !items.is_empty() && s != page && s.len() <= 2000)
+        .unwrap_or_default();
+    Ok(SearchPage {
+        items,
+        next_page,
+        ..Default::default()
+    })
+}
+
+fn map_clip(clip: ClipV2, slug: &str) -> VideoItem {
+    let ch_slug = clip
+        .channel
+        .as_ref()
+        .map(|c| c.slug.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(slug);
+    let uploader_name = clip
+        .channel
+        .as_ref()
+        .map(|c| c.username.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ch_slug.to_string());
+    let uploader_avatar_url = clip
+        .channel
+        .as_ref()
+        .and_then(|c| c.profile_picture.clone())
+        .unwrap_or_default();
+    let category = clip.category.map(|c| c.name).unwrap_or_default();
+    let views = clip.views.max(clip.view_count);
+    VideoItem {
+        url: clip_url(ch_slug, &clip.id),
+        title: clip.title,
+        thumbnail_url: clip.thumbnail_url.unwrap_or_default(),
+        uploader_name,
+        uploader_url: channel_url(ch_slug),
+        uploader_avatar_url,
+        duration_seconds: clip.duration,
+        view_count: views,
+        published_at: clip.created_at.as_deref().map(parse_timestamp).unwrap_or(0),
+        is_live: false,
+        short_description: category.clone(),
+    }
+}
 fn is_verified(value: Option<&serde_json::Value>) -> bool {
     value.is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
 }
@@ -708,6 +850,47 @@ mod tests {
         );
         let err = Service { http }.video("https://kick.com/xqc/live").unwrap_err();
         assert_eq!(err.code, NOT_FOUND);
+    }
+
+    #[test]
+    fn channel_continues_with_public_clips_only() {
+        let http = FakeHttp::new()
+            .on_get("https://kick.com/api/v2/channels/demo", r#"{"slug":"demo","id":42}"#)
+            .on_get(
+                "https://kick.com/api/v2/channels/demo/clips?sort=view&time=all&cursor=a%26b",
+                r#"{"nextCursor":"after","clips":[
+              {"id":"one","title":"A","channel":{"slug":"demo"},"privacy":"public"},
+              {"id":"one","title":"A","channel":{"slug":"demo"},"privacy":"public"},
+              {"id":"two","title":"B","channel":{"slug":"other"},"privacy":"public"},
+              {"id":"three","title":"C","channel":{"slug":"demo"},"privacy":"private"}
+            ]}"#,
+            );
+        let result = Service { http }.channel("https://kick.com/demo", "a&b").unwrap();
+        assert_eq!(result.videos.len(), 1);
+        assert_eq!(result.videos[0].url, "https://kick.com/demo/clips/one");
+        assert_eq!(result.next_page, "after");
+        assert!(
+            clip_page(r#"{"clips":[],"nextCursor":"ghost"}"#, "demo", "")
+                .unwrap()
+                .next_page
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_pages_deduplicated_channels_and_enriches_live_cards() {
+        let http=FakeHttp::new()
+            .on_get("https://kick.com/api/search?searched_word=demo",r#"{"channels":[
+              {"slug":"one"},{"slug":"ONE"},{"slug":"two"},{"slug":"three"},{"slug":"four"},{"slug":"five","id":5,"isLive":true}]}"#)
+            .on_get("https://kick.com/api/v2/channels/five",r#"{"slug":"five","id":5,"livestream":{"is_live":true,"viewer_count":310,"session_title":"Final round"}}"#);
+        let service = Service { http };
+        let first = service.search("demo", "").unwrap();
+        assert_eq!(first.channels.len(), 4);
+        let second = service.search("demo", &first.next_page).unwrap();
+        assert_eq!(second.items[0].title, "Final round");
+        assert_eq!(second.items[0].view_count, 310);
+        assert!(second.next_page.is_empty());
+        assert_eq!(service.search("demo", "bad").unwrap_err().code, BAD_INPUT);
     }
 
     #[test]
